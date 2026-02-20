@@ -1,0 +1,26 @@
+{
+	"name": "discord-codex-orchestrator",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Local-first orchestrator to run Codex sessions from Discord",
+	"scripts": {
+		"dev": "bun run src/index.ts",
+		"build": "bun build src/index.ts --outdir dist --target node --format esm --external node-pty",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"lint:fix": "biome check --write .",
+		"test": "bun test",
+		"postinstall": "node scripts/fix-node-pty.cjs"
+	},
+	"dependencies": {
+		"discord.js": "^14.25.1",
+		"node-pty": "^1.0.0",
+		"zod": "^4.3.6"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.3.15",
+		"@types/bun": "latest",
+		"typescript": "^5.9.3"
+	}
+}
