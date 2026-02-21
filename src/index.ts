@@ -72,6 +72,7 @@ async function main(): Promise<void> {
 	const runner = new Runner({
 		command: config.codexCommand,
 		args: config.codexArgs,
+		approvalPolicy: config.codexApprovalPolicy,
 	});
 	const sessions = new SessionManager(store, queue, runner, config);
 	const recovered = sessions.bootstrap();

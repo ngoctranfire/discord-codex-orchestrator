@@ -3,6 +3,9 @@ import type { AppConfig } from "../config";
 import type { SessionRecord } from "../db/schema";
 import type { Store } from "../db/store";
 import { redactSecrets } from "../utils/redact";
+import type { InteractionContext } from "./approval-context";
+import { stripAnsi } from "./approval-context";
+import { cleanOutputText } from "./output-cleaner";
 import type { SessionQueue } from "./queue";
 import type { Runner, RunnerResult } from "./runner";
 
@@ -18,7 +21,7 @@ export interface AskResult {
 
 export interface AskCallbacks {
 	onStreamChunk?: (chunk: string) => void;
-	onApprovalRequested?: (details: string) => void;
+	onInteractionRequested?: (context: InteractionContext) => void;
 }
 
 export interface LiveUpdateSnapshot {
@@ -30,8 +33,14 @@ export interface LiveUpdateSnapshot {
 	updatedAt: number | null;
 	totalChars: number;
 	outputTail: string;
-	approvalRequested: boolean;
-	approvalDetails: string | null;
+	interactionPending: boolean;
+	interactionDetails: string | null;
+	interactionKind: InteractionContext["kind"] | null;
+	interactionPrompt: string | null;
+	interactionCommand: string | null;
+	interactionOptions: string[] | null;
+	interactionSnippet: string | null;
+	interactionSecret: boolean;
 	lastState: AskResult["state"] | "error" | null;
 	lastExitCode: number | null;
 	lastDurationMs: number | null;
@@ -45,8 +54,14 @@ interface LiveUpdateState {
 	updatedAt: number | null;
 	totalChars: number;
 	outputTail: string;
-	approvalRequested: boolean;
-	approvalDetails: string | null;
+	interactionPending: boolean;
+	interactionDetails: string | null;
+	interactionKind: InteractionContext["kind"] | null;
+	interactionPrompt: string | null;
+	interactionCommand: string | null;
+	interactionOptions: string[] | null;
+	interactionSnippet: string | null;
+	interactionSecret: boolean;
 	lastState: AskResult["state"] | "error" | null;
 	lastExitCode: number | null;
 	lastDurationMs: number | null;
@@ -262,8 +277,14 @@ export class SessionManager {
 			updatedAt: state?.updatedAt ?? null,
 			totalChars: state?.totalChars ?? 0,
 			outputTail: state?.outputTail ?? "",
-			approvalRequested: state?.approvalRequested ?? false,
-			approvalDetails: state?.approvalDetails ?? null,
+			interactionPending: state?.interactionPending ?? false,
+			interactionDetails: state?.interactionDetails ?? null,
+			interactionKind: state?.interactionKind ?? null,
+			interactionPrompt: state?.interactionPrompt ?? null,
+			interactionCommand: state?.interactionCommand ?? null,
+			interactionOptions: state?.interactionOptions ?? null,
+			interactionSnippet: state?.interactionSnippet ?? null,
+			interactionSecret: state?.interactionSecret ?? false,
 			lastState: state?.lastState ?? null,
 			lastExitCode: state?.lastExitCode ?? null,
 			lastDurationMs: state?.lastDurationMs ?? null,
@@ -272,9 +293,28 @@ export class SessionManager {
 
 	respondToApproval(sessionId: string, allow: boolean): SessionRecord {
 		const session = this.getSession(sessionId);
-		if (session.status !== "running") {
+		const live = this.liveUpdatesBySession.get(sessionId);
+		if (!live?.interactionPending) {
 			throw new Error(
-				`Session '${sessionId}' is not running. Start /ask before approving.`,
+				`Session '${sessionId}' has no pending approval request.`,
+			);
+		}
+		if (
+			live.interactionKind !== "approval" &&
+			live.interactionKind !== "confirm"
+		) {
+			throw new Error(
+				`Session '${sessionId}' is waiting for ${live.interactionKind ?? "interactive"} input. Use /respond instead of /approve.`,
+			);
+		}
+		if (session.status !== "running" || !this.runner.isRunning(sessionId)) {
+			throw new Error(
+				`Session '${sessionId}' is no longer running. Approval is no longer needed.`,
+			);
+		}
+		if (!this.runner.isAwaitingApproval(sessionId)) {
+			throw new Error(
+				`Session '${sessionId}' is running but not waiting for approval right now.`,
 			);
 		}
 
@@ -286,10 +326,80 @@ export class SessionManager {
 		);
 		const current = this.liveUpdatesBySession.get(sessionId);
 		if (current) {
-			current.approvalRequested = false;
-			current.approvalDetails = allow
+			current.interactionPending = false;
+			current.interactionDetails = allow
 				? "Approved via /approve."
 				: "Rejected via /approve.";
+			current.updatedAt = Date.now();
+			this.liveUpdatesBySession.set(sessionId, current);
+		}
+		return this.getSession(sessionId);
+	}
+
+	respondToInteraction(
+		sessionId: string,
+		input: string,
+		submit = true,
+		secret = false,
+	): SessionRecord {
+		const session = this.getSession(sessionId);
+		const live = this.liveUpdatesBySession.get(sessionId);
+		if (!live?.interactionPending) {
+			throw new Error(
+				`Session '${sessionId}' has no pending interactive prompt.`,
+			);
+		}
+		if (session.status !== "running" || !this.runner.isRunning(sessionId)) {
+			throw new Error(
+				`Session '${sessionId}' is no longer running. Input is no longer needed.`,
+			);
+		}
+		if (!this.runner.isAwaitingInteraction(sessionId)) {
+			throw new Error(
+				`Session '${sessionId}' is running but not waiting for input right now.`,
+			);
+		}
+
+		this.runner.respondToInteraction(sessionId, input, submit);
+		this.store.addHeartbeat(
+			sessionId,
+			"interaction_responded",
+			session.runnerId,
+			secret ? "secret-input" : `len:${input.length}`,
+		);
+		const current = this.liveUpdatesBySession.get(sessionId);
+		if (current) {
+			current.interactionPending = !submit;
+			current.interactionDetails = submit
+				? "Input sent via /respond."
+				: "Input chunk sent via /respond (submit:false).";
+			current.updatedAt = Date.now();
+			this.liveUpdatesBySession.set(sessionId, current);
+		}
+		return this.getSession(sessionId);
+	}
+
+	sendKey(
+		sessionId: string,
+		key: "enter" | "tab" | "up" | "down" | "esc" | "ctrl-c",
+	): SessionRecord {
+		const session = this.getSession(sessionId);
+		if (session.status !== "running" || !this.runner.isRunning(sessionId)) {
+			throw new Error(
+				`Session '${sessionId}' is not running. Start /ask before sending keys.`,
+			);
+		}
+
+		this.runner.sendKey(sessionId, key);
+		this.store.addHeartbeat(
+			sessionId,
+			"interaction_key",
+			session.runnerId,
+			key,
+		);
+		const current = this.liveUpdatesBySession.get(sessionId);
+		if (current) {
+			current.interactionDetails = `Key sent: ${key}`;
 			current.updatedAt = Date.now();
 			this.liveUpdatesBySession.set(sessionId, current);
 		}
@@ -334,8 +444,14 @@ export class SessionManager {
 				updatedAt: Date.now(),
 				totalChars: 0,
 				outputTail: "",
-				approvalRequested: false,
-				approvalDetails: null,
+				interactionPending: false,
+				interactionDetails: null,
+				interactionKind: null,
+				interactionPrompt: null,
+				interactionCommand: null,
+				interactionOptions: null,
+				interactionSnippet: null,
+				interactionSecret: false,
 				lastState: null,
 				lastExitCode: null,
 				lastDurationMs: null,
@@ -356,8 +472,14 @@ export class SessionManager {
 				currentRunState.updatedAt = runStartedAt;
 				currentRunState.totalChars = 0;
 				currentRunState.outputTail = "";
-				currentRunState.approvalRequested = false;
-				currentRunState.approvalDetails = null;
+				currentRunState.interactionPending = false;
+				currentRunState.interactionDetails = null;
+				currentRunState.interactionKind = null;
+				currentRunState.interactionPrompt = null;
+				currentRunState.interactionCommand = null;
+				currentRunState.interactionOptions = null;
+				currentRunState.interactionSnippet = null;
+				currentRunState.interactionSecret = false;
 				this.liveUpdatesBySession.set(sessionId, currentRunState);
 			}
 
@@ -381,7 +503,7 @@ export class SessionManager {
 					prompt,
 					this.config.executionTimeoutMs,
 					(chunk) => {
-						const safeChunk = redactSecrets(chunk);
+						const safeChunk = redactSecrets(stripAnsi(chunk));
 						this.store.addHeartbeat(
 							sessionId,
 							"stream",
@@ -399,21 +521,64 @@ export class SessionManager {
 						}
 						callbackSet.onStreamChunk?.(safeChunk);
 					},
-					(details) => {
+					(context) => {
+						const safeReason = redactSecrets(
+							cleanOutputText(context.reason, { aggressive: true }),
+						);
+						const safeCommand = context.command
+							? redactSecrets(
+									cleanOutputText(context.command, { aggressive: true }),
+								)
+							: null;
+						const safeSnippet = redactSecrets(
+							cleanOutputText(context.snippet, { aggressive: true }),
+						);
+						const safeOptions = context.options?.map((value) =>
+							redactSecrets(cleanOutputText(value, { aggressive: true })),
+						);
+						const interactionDetails =
+							context.kind === "approval" || context.kind === "confirm"
+								? "Codex requested approval/confirmation. Use /approve allow:true|false or /respond."
+								: context.kind === "password"
+									? 'Codex requested sensitive input. Use /respond text:"..." secret:true.'
+									: context.kind === "choice"
+										? 'Codex requested a selection. Use /respond text:"<choice>".'
+										: 'Codex requested input. Use /respond text:"...".';
 						this.store.addHeartbeat(
 							sessionId,
-							"approval_requested",
+							"interaction_requested",
 							runnerId,
-							details.slice(0, 500),
+							JSON.stringify({
+								kind: context.kind,
+								reason: safeReason,
+								command: safeCommand,
+								options: safeOptions,
+								trigger: redactSecrets(context.trigger),
+							}).slice(0, 500),
 						);
 						const current = this.liveUpdatesBySession.get(sessionId);
 						if (current) {
-							current.approvalRequested = true;
-							current.approvalDetails = details;
+							current.interactionPending = true;
+							current.interactionDetails = interactionDetails;
+							current.interactionKind = context.kind;
+							current.interactionPrompt = safeReason;
+							current.interactionCommand = safeCommand;
+							current.interactionOptions = safeOptions ?? null;
+							current.interactionSnippet = safeSnippet;
+							current.interactionSecret = context.secret;
 							current.updatedAt = Date.now();
 							this.liveUpdatesBySession.set(sessionId, current);
 						}
-						callbackSet.onApprovalRequested?.(details);
+						callbackSet.onInteractionRequested?.({
+							kind: context.kind,
+							prompt: safeReason,
+							reason: safeReason,
+							command: safeCommand,
+							options: safeOptions ?? null,
+							snippet: safeSnippet,
+							trigger: redactSecrets(context.trigger),
+							secret: context.secret,
+						});
 					},
 				);
 			} catch (error) {
@@ -448,7 +613,9 @@ export class SessionManager {
 				throw error;
 			}
 
-			const safeOutput = redactSecrets(result.output);
+			const safeOutput = redactSecrets(
+				cleanOutputText(result.output, { aggressive: true }),
+			);
 
 			if (result.state === "completed") {
 				this.store.updateJob(job.id, {
@@ -489,8 +656,8 @@ export class SessionManager {
 				current.lastState = result.state;
 				current.lastExitCode = result.exitCode;
 				current.lastDurationMs = result.durationMs;
-				current.approvalRequested = false;
-				current.approvalDetails = null;
+				current.interactionPending = false;
+				current.interactionDetails = null;
 				current.outputTail = savedOutput.slice(-LIVE_OUTPUT_TAIL_LIMIT);
 				this.liveUpdatesBySession.set(sessionId, current);
 			}

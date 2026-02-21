@@ -1,6 +1,10 @@
 import { chmodSync, existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { SessionRecord } from "../db/schema";
+import {
+	extractInteractionContext,
+	type InteractionContext,
+} from "./approval-context";
 
 export type RunnerResultState = "completed" | "failed" | "timed_out";
 
@@ -15,19 +19,23 @@ export interface RunnerResult {
 interface RunnerConfig {
 	command: string;
 	args: string[];
+	approvalPolicy: "on-request" | "never";
 }
 
 interface ActiveCommand {
 	startedAt: number;
 	output: string;
+	interactionBuffer: string;
 	timeoutId: Timer;
 	forceTimeoutId?: Timer;
 	timedOut: boolean;
 	cancelled: boolean;
-	approvalNotified: boolean;
+	awaitingInput: boolean;
+	lastInteractionSignature: string | null;
+	pendingInteraction: InteractionContext | null;
 	process: Bun.Subprocess;
 	onChunk?: (chunk: string) => void;
-	onApprovalRequested?: (details: string) => void;
+	onInteractionRequested?: (context: InteractionContext) => void;
 	resolve: (result: RunnerResult) => void;
 	reject: (error: Error) => void;
 }
@@ -66,12 +74,15 @@ const CODEX_SUBCOMMANDS = new Set([
 	"features",
 	"help",
 ]);
-
-const APPROVAL_PROMPT_PATTERN =
-	/(approve|approval|allow this command|y\/n|yes\/no|continue\?)/i;
+const INTERACTION_BUFFER_LIMIT = 8000;
 
 function buildRunnerId(sessionId: string): string {
 	return `runner-${sessionId.slice(0, 8)}`;
+}
+
+function getInteractionSignature(context: InteractionContext): string {
+	const options = context.options?.join("|") ?? "";
+	return `${context.kind}|${context.prompt}|${options}|${context.command ?? ""}`;
 }
 
 export class Runner {
@@ -145,6 +156,43 @@ export class Runner {
 		return Bun.which("node") ?? "node";
 	}
 
+	private extractApprovalPolicy(args: string[]): {
+		policy: string | null;
+		sanitizedArgs: string[];
+	} {
+		let policy: string | null = null;
+		const sanitizedArgs: string[] = [];
+
+		for (let i = 0; i < args.length; i += 1) {
+			const arg = args[i];
+			if (arg.startsWith("--ask-for-approval=")) {
+				const value = arg.slice("--ask-for-approval=".length).trim();
+				if (value) {
+					policy = value;
+				}
+				continue;
+			}
+			if (arg.startsWith("-a=")) {
+				const value = arg.slice("-a=".length).trim();
+				if (value) {
+					policy = value;
+				}
+				continue;
+			}
+			if (arg === "--ask-for-approval" || arg === "-a") {
+				const candidate = args[i + 1];
+				if (candidate && !candidate.startsWith("-")) {
+					policy = candidate;
+					i += 1;
+				}
+				continue;
+			}
+			sanitizedArgs.push(arg);
+		}
+
+		return { policy, sanitizedArgs };
+	}
+
 	private buildInvocationArgs(commandPath: string, prompt: string): string[] {
 		const hasPromptPlaceholder = this.config.args.includes("{prompt}");
 		let resolvedArgs = this.config.args.map((arg) =>
@@ -152,6 +200,9 @@ export class Runner {
 		);
 
 		if (this.isCodexExecutable(commandPath)) {
+			const extractedApproval = this.extractApprovalPolicy(resolvedArgs);
+			resolvedArgs = extractedApproval.sanitizedArgs;
+
 			const hasSubcommand = resolvedArgs.some((arg) =>
 				CODEX_SUBCOMMANDS.has(arg),
 			);
@@ -159,18 +210,18 @@ export class Runner {
 				resolvedArgs = ["exec", ...resolvedArgs];
 			}
 
-			if (resolvedArgs.includes("exec")) {
-				const sanitized: string[] = [];
-				for (let i = 0; i < resolvedArgs.length; i += 1) {
-					const arg = resolvedArgs[i];
-					if (arg === "--ask-for-approval" || arg === "-a") {
-						i += 1;
-						continue;
-					}
-					sanitized.push(arg);
-				}
-				resolvedArgs = sanitized;
-			}
+			const approvalPolicy =
+				extractedApproval.policy ?? this.config.approvalPolicy;
+			const subcommandIndex = resolvedArgs.findIndex((arg) =>
+				CODEX_SUBCOMMANDS.has(arg),
+			);
+			const approvalInsertIndex = subcommandIndex >= 0 ? subcommandIndex : 0;
+			resolvedArgs.splice(
+				approvalInsertIndex,
+				0,
+				"--ask-for-approval",
+				approvalPolicy,
+			);
 
 			const execIndex = resolvedArgs.indexOf("exec");
 			const hasSkipRepoCheckFlag = resolvedArgs.includes(
@@ -255,17 +306,24 @@ export class Runner {
 
 		const active = sessionProcess.active;
 		active.output += data;
+		active.interactionBuffer = `${active.interactionBuffer}${data}`.slice(
+			-INTERACTION_BUFFER_LIMIT,
+		);
 		active.onChunk?.(data);
 
-		if (
-			!active.approvalNotified &&
-			APPROVAL_PROMPT_PATTERN.test(active.output.slice(-2000))
-		) {
-			active.approvalNotified = true;
-			active.onApprovalRequested?.(
-				"Codex requested approval. Use /approve to continue or /approve allow:false to reject.",
-			);
+		const context = extractInteractionContext(active.interactionBuffer);
+		if (!context) {
+			return;
 		}
+		const signature = getInteractionSignature(context);
+		if (active.lastInteractionSignature === signature) {
+			return;
+		}
+
+		active.awaitingInput = true;
+		active.lastInteractionSignature = signature;
+		active.pendingInteraction = context;
+		active.onInteractionRequested?.(context);
 	}
 
 	private writeToProcessStdin(process: Bun.Subprocess, data: string): void {
@@ -356,22 +414,76 @@ export class Runner {
 		return !!this.sessionProcesses.get(sessionId)?.active;
 	}
 
-	isAwaitingApproval(sessionId: string): boolean {
+	isAwaitingInteraction(sessionId: string): boolean {
 		const active = this.sessionProcesses.get(sessionId)?.active;
-		return !!active?.approvalNotified;
+		return !!active?.awaitingInput;
 	}
 
-	respondToApproval(sessionId: string, allow: boolean): void {
+	isAwaitingApproval(sessionId: string): boolean {
+		const active = this.sessionProcesses.get(sessionId)?.active;
+		if (!active?.awaitingInput || !active.pendingInteraction) {
+			return false;
+		}
+		return (
+			active.pendingInteraction.kind === "approval" ||
+			active.pendingInteraction.kind === "confirm"
+		);
+	}
+
+	getPendingInteraction(sessionId: string): InteractionContext | null {
+		const active = this.sessionProcesses.get(sessionId)?.active;
+		return active?.pendingInteraction ?? null;
+	}
+
+	respondToInteraction(sessionId: string, input: string, submit = true): void {
 		const sessionProcess = this.sessionProcesses.get(sessionId);
 		if (!sessionProcess?.active) {
 			throw new Error(`Session ${sessionId} has no active PTY command.`);
 		}
 
-		sessionProcess.active.approvalNotified = false;
-		this.writeToProcessStdin(
-			sessionProcess.active.process,
-			allow ? "y\n" : "n\n",
-		);
+		const payload = submit ? `${input}\n` : input;
+		if (submit) {
+			sessionProcess.active.awaitingInput = false;
+			sessionProcess.active.pendingInteraction = null;
+			sessionProcess.active.lastInteractionSignature = null;
+			sessionProcess.active.interactionBuffer = "";
+		}
+		this.writeToProcessStdin(sessionProcess.active.process, payload);
+	}
+
+	sendKey(
+		sessionId: string,
+		key: "enter" | "tab" | "up" | "down" | "esc" | "ctrl-c",
+	): void {
+		const sessionProcess = this.sessionProcesses.get(sessionId);
+		if (!sessionProcess?.active) {
+			throw new Error(`Session ${sessionId} has no active PTY command.`);
+		}
+
+		const keyMap: Record<string, string> = {
+			enter: "\n",
+			tab: "\t",
+			up: "\u001B[A",
+			down: "\u001B[B",
+			esc: "\u001B",
+			"ctrl-c": "\u0003",
+		};
+		const payload = keyMap[key];
+		if (!payload) {
+			throw new Error(`Unsupported key: ${key}`);
+		}
+
+		if (key === "enter") {
+			sessionProcess.active.awaitingInput = false;
+			sessionProcess.active.pendingInteraction = null;
+			sessionProcess.active.lastInteractionSignature = null;
+			sessionProcess.active.interactionBuffer = "";
+		}
+		this.writeToProcessStdin(sessionProcess.active.process, payload);
+	}
+
+	respondToApproval(sessionId: string, allow: boolean): void {
+		this.respondToInteraction(sessionId, allow ? "y" : "n", true);
 	}
 
 	executePrompt(
@@ -379,7 +491,7 @@ export class Runner {
 		prompt: string,
 		timeoutMs: number,
 		onChunk?: (chunk: string) => void,
-		onApprovalRequested?: (details: string) => void,
+		onInteractionRequested?: (context: InteractionContext) => void,
 	): Promise<RunnerResult> {
 		if (!existsSync(session.cwd)) {
 			throw new Error(
@@ -408,6 +520,7 @@ export class Runner {
 			const active: ActiveCommand = {
 				startedAt: Date.now(),
 				output: "",
+				interactionBuffer: "",
 				timeoutId: setTimeout(() => {
 					active.timedOut = true;
 					const current = this.sessionProcesses.get(session.id);
@@ -439,10 +552,12 @@ export class Runner {
 				}, timeoutMs),
 				timedOut: false,
 				cancelled: false,
-				approvalNotified: false,
+				awaitingInput: false,
+				lastInteractionSignature: null,
+				pendingInteraction: null,
 				process,
 				onChunk,
-				onApprovalRequested,
+				onInteractionRequested,
 				resolve,
 				reject,
 			};

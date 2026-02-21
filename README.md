@@ -29,6 +29,7 @@ Required values in `.env`:
 Optional but recommended:
 - `DISCORD_GUILD_ID` for fast guild-only command registration during development
 - `CODEX_COMMAND` and `CODEX_ARGS` if `codex` is not directly runnable
+- `CODEX_APPROVAL_POLICY` (`on-request` default, or `never`)
 - `PASTE_API_URL` + `PASTE_TRIGGER_CHARS` for long output offloading
 
 4. Start the bot:
@@ -39,13 +40,17 @@ bun run dev
 ## Usage
 
 1. Run `/new repo:<allowed repo name/path> branch:<optional>` in a text channel.
-2. Open the created thread and run `/ask prompt:<text>`.
-3. Use `/steer prompt:<correction>` to course-correct a running/next step.
-4. If Codex emits an interactive approval prompt, run `/approve allow:true` (or `false`) in that session thread.
-5. Use `/updates` or `/live-report` when you want a current progress snapshot (pull-based, low spam).
-6. Manage sessions with `/list`, `/switch`, `/fork`, `/pause`, `/resume`, `/stop`, `/status`.
+2. Open the created thread and run `/ask prompt:<text>` (thread-only).
+3. Use `/steer prompt:<correction>` in the session thread to course-correct a running/next step.
+4. If Codex asks for any interactive input (approval, selection, password, text), respond in the same thread:
+- `/approve allow:true|false` for yes/no approval prompts
+- `/respond text:"..." submit:true|false secret:true|false` for text/password/choice input
+- `/send-key key:enter|tab|up|down|esc|ctrl-c` for control/navigation input
+5. Use `/updates` in the session thread when you want a current progress snapshot (pull-based, low spam).
+6. Use `/active-threads` to get open session thread links with repo/branch/runtime summary.
+7. Manage sessions with `/list`, `/switch`, `/fork`, `/pause`, `/resume`, `/stop`, `/status`.
 
-In a session thread, `sessionid` is optional for `fork/pause/resume/stop/status/ask/steer/approve/updates/live-report`.
+`/ask`, `/steer`, `/approve`, `/respond`, `/send-key`, and `/updates` are thread-only and do not accept `sessionid`.
 
 ## Project Decisions
 
@@ -56,8 +61,9 @@ In a session thread, `sessionid` is optional for `fork/pause/resume/stop/status/
 - Persistence: SQLite (`bun:sqlite`, WAL mode) stores sessions/messages/jobs/heartbeats and restores sessions after restart.
 - Execution model: Bun app runtime with a Node PTY bridge (`scripts/codex-pty-proxy.mjs`) for reliable `node-pty` behavior.
 - Command model: each `/ask` or `/steer` launches a fresh Codex PTY command process (instead of keeping one long-lived PTY shell).
+- Interaction model: structured detector (ANSI-stripped + redacted context) captures approval, confirm, choice, password, and text-input prompts.
 - Update model: bot avoids continuous output spam; use `/updates` for on-demand progress and output tail.
-- Operator visibility: every reply includes metadata footer (`session/runner/thread/repo/branch/cwd/status`).
+- Operator visibility: every reply includes metadata footer (`session/runner/thread/repo@branch/status`).
 
 ## Runtime Notes
 
@@ -83,5 +89,6 @@ In a session thread, `sessionid` is optional for `fork/pause/resume/stop/status/
 - Slash commands not appearing globally yet: set `DISCORD_GUILD_ID` for immediate guild registration.
 - Long outputs: configure `PASTE_API_URL` to return summary + link instead of flooding Discord.
 - Jobs timing out: raise `EXECUTION_TIMEOUT_MS` in `.env` for longer Codex tasks.
+- Need interactive approvals/prompts: set `CODEX_APPROVAL_POLICY=on-request` (default) and restart the bot.
 - Startup says another process is running: stop old `bun run src/index.ts` instances; only one orchestrator instance should run per DB.
 - PTY commands appear hung with no output: verify `node` is installed and reachable in `PATH` (the PTY bridge runs via Node).

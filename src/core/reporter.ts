@@ -10,9 +10,7 @@ export function formatFooter(
 		`[session:${session.id}]`,
 		`[runner:${resolvedRunner}]`,
 		`[thread:${session.threadId ?? "none"}]`,
-		`[repo:${session.repoName}]`,
-		`[branch:${session.branch}]`,
-		`[cwd:${session.cwd}]`,
+		`[repo:${session.repoName}@${session.branch}]`,
 		`[status:${session.status}]`,
 	].join(" ");
 }

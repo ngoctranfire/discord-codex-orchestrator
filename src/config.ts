@@ -4,6 +4,11 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 
 const DEFAULT_DB_PATH = "./data/orchestrator.db";
+const approvalPolicySchema = z
+	.string()
+	.default("on-request")
+	.transform((value) => value.trim().toLowerCase().replaceAll("_", "-"))
+	.pipe(z.enum(["on-request", "never"]));
 
 function loadEnvFile(): void {
 	const envPath = resolve(process.cwd(), ".env");
@@ -44,6 +49,7 @@ const envSchema = z.object({
 	PASTE_TRIGGER_CHARS: z.coerce.number().int().positive().default(6000),
 	CODEX_COMMAND: z.string().min(1).default("codex"),
 	CODEX_ARGS: z.string().default(""),
+	CODEX_APPROVAL_POLICY: approvalPolicySchema,
 });
 
 export interface AppConfig {
@@ -58,6 +64,7 @@ export interface AppConfig {
 	pasteTriggerChars: number;
 	codexCommand: string;
 	codexArgs: string[];
+	codexApprovalPolicy: "on-request" | "never";
 }
 
 function splitArgs(input: string): string[] {
@@ -202,5 +209,6 @@ export function loadConfig(): AppConfig {
 		pasteTriggerChars: env.PASTE_TRIGGER_CHARS,
 		codexCommand: env.CODEX_COMMAND,
 		codexArgs: splitArgs(env.CODEX_ARGS),
+		codexApprovalPolicy: env.CODEX_APPROVAL_POLICY,
 	};
 }

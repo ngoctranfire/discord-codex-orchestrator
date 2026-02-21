@@ -16,6 +16,8 @@ import {
 	ThreadAutoArchiveDuration,
 } from "discord.js";
 import type { AppConfig } from "../config";
+import type { InteractionContext } from "../core/approval-context";
+import { cleanOutputText } from "../core/output-cleaner";
 import { formatFooter, splitForDiscord, withFooter } from "../core/reporter";
 import type { SessionManager } from "../core/session-manager";
 import type { SessionRecord } from "../db/schema";
@@ -25,6 +27,11 @@ const LONG_TASK_DURATION_MS = 60_000;
 const LONG_TASK_OUTPUT_CHARS = 4000;
 const DISCORD_SAFE_MESSAGE_CHARS = 1800;
 const UPDATE_SNIPPET_CHARS = 1200;
+const INTERACTION_MESSAGE_SNIPPET_CHARS = 700;
+
+function sanitizeCodeBlockContent(input: string, maxChars: number): string {
+	return input.replaceAll("```", "'''").slice(0, maxChars);
+}
 
 function buildCommands() {
 	return [
@@ -45,6 +52,11 @@ function buildCommands() {
 					.setRequired(false),
 			),
 		new SlashCommandBuilder().setName("list").setDescription("List sessions"),
+		new SlashCommandBuilder()
+			.setName("active-threads")
+			.setDescription(
+				"List active session threads with repo, branch, and runtime status",
+			),
 		new SlashCommandBuilder()
 			.setName("switch")
 			.setDescription("Switch active session for this channel")
@@ -117,14 +129,6 @@ function buildCommands() {
 					.setName("prompt")
 					.setDescription("Prompt text")
 					.setRequired(true),
-			)
-			.addStringOption((option) =>
-				option
-					.setName("sessionid")
-					.setDescription(
-						"Session ID (optional when run inside session thread)",
-					)
-					.setRequired(false),
 			),
 		new SlashCommandBuilder()
 			.setName("steer")
@@ -134,54 +138,57 @@ function buildCommands() {
 					.setName("prompt")
 					.setDescription("Steering instruction")
 					.setRequired(true),
-			)
-			.addStringOption((option) =>
-				option
-					.setName("sessionid")
-					.setDescription(
-						"Session ID (optional when run inside session thread)",
-					)
-					.setRequired(false),
 			),
 		new SlashCommandBuilder()
 			.setName("approve")
-			.setDescription("Respond to a pending approval request")
+			.setDescription("Respond to a pending approval request in this thread")
 			.addBooleanOption((option) =>
 				option
 					.setName("allow")
 					.setDescription("true=approve, false=reject")
 					.setRequired(false),
-			)
+			),
+		new SlashCommandBuilder()
+			.setName("respond")
+			.setDescription("Respond to a pending interactive prompt in this thread")
 			.addStringOption((option) =>
 				option
-					.setName("sessionid")
-					.setDescription(
-						"Session ID (optional when run inside session thread)",
-					)
+					.setName("text")
+					.setDescription("Input text to send")
+					.setRequired(true),
+			)
+			.addBooleanOption((option) =>
+				option
+					.setName("submit")
+					.setDescription("Append Enter/newline after input (default true)")
 					.setRequired(false),
+			)
+			.addBooleanOption((option) =>
+				option
+					.setName("secret")
+					.setDescription("Treat this as sensitive input (not echoed in logs)")
+					.setRequired(false),
+			),
+		new SlashCommandBuilder()
+			.setName("send-key")
+			.setDescription("Send a control/navigation key to the running session")
+			.addStringOption((option) =>
+				option
+					.setName("key")
+					.setDescription("Key to send")
+					.setRequired(true)
+					.addChoices(
+						{ name: "enter", value: "enter" },
+						{ name: "tab", value: "tab" },
+						{ name: "up", value: "up" },
+						{ name: "down", value: "down" },
+						{ name: "esc", value: "esc" },
+						{ name: "ctrl-c", value: "ctrl-c" },
+					),
 			),
 		new SlashCommandBuilder()
 			.setName("updates")
-			.setDescription("Show current progress snapshot without streaming spam")
-			.addStringOption((option) =>
-				option
-					.setName("sessionid")
-					.setDescription(
-						"Session ID (optional when run inside session thread)",
-					)
-					.setRequired(false),
-			),
-		new SlashCommandBuilder()
-			.setName("live-report")
-			.setDescription("Show the latest agent output snapshot for this session")
-			.addStringOption((option) =>
-				option
-					.setName("sessionid")
-					.setDescription(
-						"Session ID (optional when run inside session thread)",
-					)
-					.setRequired(false),
-			),
+			.setDescription("Show current progress snapshot for this session thread"),
 	];
 }
 
@@ -503,6 +510,26 @@ export class DiscordBot {
 		);
 	}
 
+	private requireThreadSession(
+		interaction: ChatInputCommandInteraction,
+		commandName: string,
+	): SessionRecord {
+		const channel = interaction.channel;
+		if (!channel?.isThread()) {
+			throw new Error(
+				`/${commandName} can only be used inside a session thread.`,
+			);
+		}
+
+		const session = this.sessions.getSessionByThread(interaction.channelId);
+		if (!session) {
+			throw new Error(
+				`No orchestrator session is linked to this thread. Use /new first.`,
+			);
+		}
+		return session;
+	}
+
 	private async runSessionPrompt(
 		interaction: ChatInputCommandInteraction,
 		sessionId: string,
@@ -524,22 +551,47 @@ export class DiscordBot {
 			mode === "steer"
 				? `STEERING UPDATE\n\n${prompt}\n\nAdjust your current approach accordingly and continue from current context.`
 				: prompt;
-		let approvalAnnounced = false;
+		let interactionAnnounced = false;
 
 		const result = await this.sessions.ask(sessionId, effectivePrompt, {
-			onApprovalRequested: async (details) => {
-				if (approvalAnnounced) {
+			onInteractionRequested: async (context: InteractionContext) => {
+				if (interactionAnnounced) {
 					return;
 				}
-				approvalAnnounced = true;
+				interactionAnnounced = true;
 				const session = this.sessions.getSession(sessionId);
+				const action = context.command?.trim() || "not explicitly provided";
+				const reason = context.reason.trim() || "Interactive prompt detected.";
+				const options = context.options?.length
+					? context.options.join(" | ")
+					: null;
+				const snippet = sanitizeCodeBlockContent(
+					context.snippet || context.trigger,
+					INTERACTION_MESSAGE_SNIPPET_CHARS,
+				);
+				const lines = [
+					"Input requested by Codex.",
+					`Type: ${context.kind}`,
+					`Prompt: ${reason}`,
+					`Action: ${action}`,
+				];
+				if (options) {
+					lines.push(`Options: ${options}`);
+				}
+				if (snippet.trim()) {
+					lines.push("", "Recent context:", "```", snippet, "```");
+				}
+				if (context.kind === "approval" || context.kind === "confirm") {
+					lines.push("", "Use /approve allow:true or /approve allow:false.");
+				}
+				lines.push(
+					"",
+					'Use /respond text:"..." (add secret:true for passwords).',
+				);
+				lines.push("Use /send-key for enter/tab/arrow/esc/ctrl-c controls.");
+				const content = lines.join("\n");
 				await interaction
-					.followUp(
-						withFooter(
-							`Approval requested by Codex.\n${details}\n\nUse /approve allow:true or /approve allow:false.`,
-							session,
-						),
-					)
+					.followUp(withFooter(content, session))
 					.catch(() => undefined);
 			},
 		});
@@ -547,11 +599,12 @@ export class DiscordBot {
 		const isLongTask =
 			result.durationMs >= LONG_TASK_DURATION_MS ||
 			result.output.length >= LONG_TASK_OUTPUT_CHARS;
+		const cleanedOutput = cleanOutputText(result.output, { aggressive: true });
 		const baseBody = isLongTask
 			? `${header}\n\nSummary\n${extractSummary(
-					result.output,
+					cleanedOutput,
 				)}\n\nSteer next step with /steer prompt:"<correction>"`
-			: `${header}\n\n${result.output}`;
+			: `${header}\n\n${cleanedOutput}`;
 		const fullBody = withFooter(baseBody, result.session, result.runnerId);
 		const shouldUsePaste =
 			!!this.config.pasteApiUrl &&
@@ -571,7 +624,7 @@ export class DiscordBot {
 				prompt,
 				"",
 				"Output:",
-				result.output,
+				cleanedOutput,
 			].join("\n");
 			const pasteUrl = await uploadPaste(
 				this.config.pasteApiUrl as string,
@@ -579,7 +632,7 @@ export class DiscordBot {
 			);
 			if (pasteUrl) {
 				const shortBody = `${header}\n\nSummary\n${extractSummary(
-					result.output,
+					cleanedOutput,
 				)}\n\nFull output: ${pasteUrl}\n\nSteer next step with /steer prompt:"<correction>"`;
 				await replyInChunks(
 					interaction,
@@ -648,6 +701,38 @@ export class DiscordBot {
 					return `${threadRef} ${formatFooter(session)}`;
 				});
 				await replyInChunks(interaction, lines.join("\n"));
+				return;
+			}
+			case "active-threads": {
+				const sessions = this.sessions
+					.listSessions()
+					.filter(
+						(session) => session.threadId && session.status !== "stopped",
+					);
+				if (sessions.length === 0) {
+					await interaction.editReply("No active session threads.");
+					return;
+				}
+
+				const lines = sessions.map((session) => {
+					const update = this.sessions.getLiveUpdate(session.id);
+					const runtimeState = update.running
+						? "running"
+						: update.pendingJobs > 0
+							? "queued"
+							: "idle";
+					const threadRef = session.threadId ? `<#${session.threadId}>` : "n/a";
+					const last = update.lastState ?? "unknown";
+					const interaction = update.interactionPending
+						? (update.interactionKind ?? "yes")
+						: "none";
+					return `${threadRef} | ${session.repoName}@${session.branch} | session:${session.id.slice(0, 8)} | status:${session.status} | runtime:${runtimeState} | last:${last} | input:${interaction}`;
+				});
+
+				await replyInChunks(
+					interaction,
+					`Active Threads (${sessions.length})\n${lines.join("\n")}`,
+				);
 				return;
 			}
 			case "switch": {
@@ -739,47 +824,68 @@ export class DiscordBot {
 				return;
 			}
 			case "ask": {
-				const sessionId = this.resolveSessionId(
-					interaction,
-					interaction.options.getString("sessionid"),
-				);
+				const session = this.requireThreadSession(interaction, "ask");
 				const prompt = interaction.options.getString("prompt", true);
-				await this.runSessionPrompt(interaction, sessionId, prompt, "ask");
+				await this.runSessionPrompt(interaction, session.id, prompt, "ask");
 				return;
 			}
 			case "steer": {
-				const sessionId = this.resolveSessionId(
-					interaction,
-					interaction.options.getString("sessionid"),
-				);
+				const session = this.requireThreadSession(interaction, "steer");
 				const prompt = interaction.options.getString("prompt", true);
-				await this.runSessionPrompt(interaction, sessionId, prompt, "steer");
+				await this.runSessionPrompt(interaction, session.id, prompt, "steer");
 				return;
 			}
 			case "approve": {
-				const sessionId = this.resolveSessionId(
-					interaction,
-					interaction.options.getString("sessionid"),
-				);
+				const session = this.requireThreadSession(interaction, "approve");
 				const allow = interaction.options.getBoolean("allow") ?? true;
-				const session = this.sessions.respondToApproval(sessionId, allow);
+				const updated = this.sessions.respondToApproval(session.id, allow);
 				await interaction.editReply(
 					withFooter(
 						allow
 							? "Approval sent to running command."
 							: "Rejection sent to running command.",
-						session,
+						updated,
 					),
 				);
 				return;
 			}
-			case "updates":
-			case "live-report": {
-				const sessionId = this.resolveSessionId(
-					interaction,
-					interaction.options.getString("sessionid"),
+			case "respond": {
+				const session = this.requireThreadSession(interaction, "respond");
+				const text = interaction.options.getString("text", true);
+				const submit = interaction.options.getBoolean("submit") ?? true;
+				const secret = interaction.options.getBoolean("secret") ?? false;
+				const updated = this.sessions.respondToInteraction(
+					session.id,
+					text,
+					submit,
+					secret,
 				);
-				const update = this.sessions.getLiveUpdate(sessionId);
+				await interaction.editReply(
+					withFooter(
+						secret
+							? "Sensitive input sent to running command."
+							: "Input sent to running command.",
+						updated,
+					),
+				);
+				return;
+			}
+			case "send-key": {
+				const session = this.requireThreadSession(interaction, "send-key");
+				const key = interaction.options.getString("key", true) as
+					| "enter"
+					| "tab"
+					| "up"
+					| "down"
+					| "esc"
+					| "ctrl-c";
+				const updated = this.sessions.sendKey(session.id, key);
+				await interaction.editReply(withFooter(`Key sent: ${key}`, updated));
+				return;
+			}
+			case "updates": {
+				const session = this.requireThreadSession(interaction, "updates");
+				const update = this.sessions.getLiveUpdate(session.id);
 				const now = Date.now();
 				const elapsedSec = update.startedAt
 					? Math.max(1, Math.floor((now - update.startedAt) / 1000))
@@ -804,14 +910,56 @@ export class DiscordBot {
 					`Elapsed: ${elapsedSec ? `${elapsedSec}s` : "n/a"}`,
 					`Last update: ${lastUpdateSec ? `${lastUpdateSec}s ago` : "n/a"}`,
 					`Streamed chars: ${update.totalChars}`,
-					`Approval pending: ${update.approvalRequested ? "yes" : "no"}`,
+					`Interaction pending: ${update.interactionPending ? "yes" : "no"}`,
 				];
-				if (update.approvalDetails) {
-					lines.push(`Approval details: ${update.approvalDetails}`);
+				if (update.interactionDetails) {
+					lines.push(`Interaction details: ${update.interactionDetails}`);
+				}
+				if (update.interactionPending && update.interactionKind) {
+					lines.push(`Interaction type: ${update.interactionKind}`);
+				}
+				if (update.interactionPending && update.interactionPrompt) {
+					lines.push(`Interaction prompt: ${update.interactionPrompt}`);
+				}
+				if (update.interactionPending && update.interactionCommand) {
+					lines.push(`Interaction action: ${update.interactionCommand}`);
+				}
+				if (
+					update.interactionPending &&
+					update.interactionOptions &&
+					update.interactionOptions.length > 0
+				) {
+					lines.push(
+						`Interaction options: ${update.interactionOptions.join(" | ")}`,
+					);
+				}
+				if (update.interactionPending && update.interactionSecret) {
+					lines.push("Interaction input: sensitive");
+				}
+				if (update.interactionPending && update.interactionSnippet?.trim()) {
+					const interactionSnippet = sanitizeCodeBlockContent(
+						cleanOutputText(update.interactionSnippet, { aggressive: true }),
+						UPDATE_SNIPPET_CHARS,
+					);
+					lines.push(
+						"",
+						"Interaction context:",
+						"```",
+						interactionSnippet,
+						"```",
+					);
 				}
 				if (update.outputTail.trim()) {
-					const snippet = update.outputTail.slice(-UPDATE_SNIPPET_CHARS);
-					lines.push("", "Output tail:", "```", snippet, "```");
+					const cleanedTail = cleanOutputText(update.outputTail, {
+						aggressive: true,
+					});
+					const snippet = sanitizeCodeBlockContent(
+						cleanedTail.slice(-UPDATE_SNIPPET_CHARS),
+						UPDATE_SNIPPET_CHARS,
+					);
+					if (snippet.trim()) {
+						lines.push("", "Output tail:", "```", snippet, "```");
+					}
 				}
 
 				await replyInChunks(
