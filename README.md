@@ -16,26 +16,52 @@ Local-first Discord bot for running Codex CLI jobs across multiple repo-scoped s
 bun install
 ```
 
-3. Configure env:
+3. Bootstrap local config:
 ```bash
-cp .env.example .env
+bun run setup
 ```
 
 Required values in `.env`:
 - `DISCORD_TOKEN`
 - `DISCORD_APP_ID`
-- Either `REPO_ALLOWLIST=/abs/path/repo-a,/abs/path/repo-b` or `REPO_ALLOWLIST_FILE=./config/repos.example.json`
+- Either `REPO_ALLOWLIST=/abs/path/repo-a,/abs/path/repo-b` or `REPO_ALLOWLIST_FILE=./config/repos.local.json`
+
+Required values in `config/repos.local.json`:
+- Add at least one allowed repo path to the `repos` array.
 
 Optional but recommended:
 - `DISCORD_GUILD_ID` for fast guild-only command registration during development
 - `CODEX_COMMAND` and `CODEX_ARGS` if `codex` is not directly runnable
 - `CODEX_APPROVAL_POLICY` (`on-request` default, or `never`)
-- `PASTE_API_URL` + `PASTE_TRIGGER_CHARS` for long output offloading
+- `PASTEBIN_DEV_KEY` for Pastebin upload support on long outputs
+- `PASTEBIN_USER_KEY` if you want pastes attached to your Pastebin account
+- `PASTEBIN_PRIVACY` (`0` public, `1` unlisted, `2` private), `PASTEBIN_EXPIRE`, `PASTEBIN_FORMAT`, `PASTEBIN_NAME_PREFIX`
+- `PASTEBIN_TRIGGER_CHARS` to control when uploads are used
 
 4. Start the bot:
 ```bash
-bun run dev
+bun run start
 ```
+
+## Non-Publish Deployment
+
+This project is intentionally `private` in `package.json` to prevent accidental npm publishing.  
+Other users can deploy directly from the repository:
+
+```bash
+git clone <your-repo-url>
+cd discord-codex-orchestrator
+bun install
+bun run setup
+bun run start
+```
+
+For a built entrypoint instead of source execution:
+```bash
+bun run start:dist
+```
+
+Detailed steps: `docs/DEPLOY_NON_PUBLISH.md`
 
 ## Usage
 
@@ -77,7 +103,10 @@ bun run dev
 
 ## Scripts
 
+- `bun run setup`
 - `bun run dev`
+- `bun run start`
+- `bun run start:dist`
 - `bun run build`
 - `bun run typecheck`
 - `bun run lint`
@@ -87,7 +116,7 @@ bun run dev
 
 - `ENOENT` for codex: set `CODEX_COMMAND` to the full executable path.
 - Slash commands not appearing globally yet: set `DISCORD_GUILD_ID` for immediate guild registration.
-- Long outputs: configure `PASTE_API_URL` to return summary + link instead of flooding Discord.
+- Long outputs: configure `PASTEBIN_DEV_KEY`; if Pastebin upload is unavailable, the bot attaches a `.md` file in-thread as fallback.
 - Jobs timing out: raise `EXECUTION_TIMEOUT_MS` in `.env` for longer Codex tasks.
 - Need interactive approvals/prompts: set `CODEX_APPROVAL_POLICY=on-request` (default) and restart the bot.
 - Startup says another process is running: stop old `bun run src/index.ts` instances; only one orchestrator instance should run per DB.

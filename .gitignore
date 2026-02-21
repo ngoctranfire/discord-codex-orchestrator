@@ -30,6 +30,8 @@ bun-debug.log*
 data/*.db
 data/*.db-*
 data/*.lock
+config/repos.local.json
+config/repos.local.txt
 
 # editors and OS files
 .vscode/

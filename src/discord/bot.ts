@@ -28,9 +28,38 @@ const LONG_TASK_OUTPUT_CHARS = 4000;
 const DISCORD_SAFE_MESSAGE_CHARS = 1800;
 const UPDATE_SNIPPET_CHARS = 1200;
 const INTERACTION_MESSAGE_SNIPPET_CHARS = 700;
+const ATTACHMENT_MAX_CHARS = 300_000;
+const SUMMARY_MAX_CHARS = 1200;
+const SUMMARY_FALLBACK_LINE_COUNT = 12;
+const SUMMARY_HEADING_PATTERN = /^\s{0,3}(#{1,6}\s*)?summary\b[:\s-]*/i;
+const MARKDOWN_HEADING_PATTERN = /^\s{0,3}#{1,6}\s+\S+/;
+const SUMMARY_NOISE_PATTERNS: RegExp[] = [
+	/^openai codex v/i,
+	/^(workdir|model|provider|approval|sandbox|reasoning effort|reasoning summaries|session id):/i,
+	/^mcp(?:\sstartup)?:/i,
+	/^starting$/i,
+	/^tokens used$/i,
+	/^\d[\d,]*$/,
+	/^steer next step with\s+\/steer\b/i,
+	/^\[(session|runner|thread|repo|status):/i,
+	/^(user|assistant|system)\s+/i,
+];
+const PASTEBIN_POST_URL = "https://pastebin.com/api/api_post.php";
 
 function sanitizeCodeBlockContent(input: string, maxChars: number): string {
 	return input.replaceAll("```", "'''").slice(0, maxChars);
+}
+
+function toCodeBlock(content: string, language = "text"): string {
+	const safe = sanitizeCodeBlockContent(content, 10_000);
+	return `\`\`\`${language}\n${safe}\n\`\`\``;
+}
+
+function formatKeyValueBlock(
+	entries: Array<[string, string | number | boolean]>,
+): string {
+	const lines = entries.map(([key, value]) => `${key}: ${value}`);
+	return toCodeBlock(lines.join("\n"), "yaml");
 }
 
 function buildCommands() {
@@ -233,33 +262,79 @@ function extractSummary(output: string): string {
 		return "No output was returned.";
 	}
 
-	const lines = cleaned.split("\n");
+	const lines = cleaned.split("\n").map((line) => line.trimEnd());
 	const summaryStart = lines.findIndex((line) =>
-		/^\s{0,3}(#{1,6}\s*)?summary\b/i.test(line.trim()),
+		SUMMARY_HEADING_PATTERN.test(line.trim()),
 	);
+
+	const isNoise = (line: string): boolean =>
+		SUMMARY_NOISE_PATTERNS.some((pattern) => pattern.test(line.trim()));
+
 	if (summaryStart >= 0) {
 		const summaryLines: string[] = [];
 		for (const line of lines.slice(summaryStart)) {
 			if (
 				summaryLines.length > 0 &&
-				/^\s{0,3}#{1,6}\s+\S+/.test(line) &&
-				!/^\s{0,3}(#{1,6}\s*)?summary\b/i.test(line.trim())
+				MARKDOWN_HEADING_PATTERN.test(line) &&
+				!SUMMARY_HEADING_PATTERN.test(line.trim())
 			) {
 				break;
 			}
 			summaryLines.push(line);
-			if (summaryLines.join("\n").length > 1200) {
+			if (summaryLines.join("\n").length > SUMMARY_MAX_CHARS) {
 				break;
 			}
 		}
-		return summaryLines.join("\n").trim().slice(0, 1200);
+
+		if (summaryLines.length > 0) {
+			summaryLines[0] = summaryLines[0]
+				.replace(SUMMARY_HEADING_PATTERN, "")
+				.trim();
+		}
+
+		const summary = summaryLines
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0)
+			.filter((line) => !isNoise(line))
+			.join("\n")
+			.trim()
+			.slice(0, SUMMARY_MAX_CHARS);
+
+		return summary || "No concise summary was produced.";
 	}
 
 	const fallback = lines
+		.map((line) => line.trim())
 		.filter((line) => line.trim().length > 0)
-		.slice(0, 12)
-		.join("\n");
-	return fallback.slice(0, 1200);
+		.filter((line) => !isNoise(line))
+		.slice(-SUMMARY_FALLBACK_LINE_COUNT)
+		.join("\n")
+		.trim()
+		.slice(0, SUMMARY_MAX_CHARS);
+	return fallback || "No concise summary was produced.";
+}
+
+function formatDuration(durationMs: number): string {
+	if (durationMs < 1000) {
+		return `${durationMs}ms`;
+	}
+
+	const seconds = durationMs / 1000;
+	if (seconds < 60) {
+		const rounded =
+			seconds >= 10 ? Math.round(seconds) : Math.round(seconds * 10) / 10;
+		return `${rounded}s`;
+	}
+
+	const minutes = Math.floor(seconds / 60);
+	const remaining = Math.round(seconds % 60);
+	if (remaining === 0) {
+		return `${minutes}m`;
+	}
+	if (remaining === 60) {
+		return `${minutes + 1}m`;
+	}
+	return `${minutes}m ${remaining}s`;
 }
 
 async function replyInChunks(
@@ -298,59 +373,71 @@ async function sendChannelMessageInChunks(
 	}
 }
 
-function extractPasteUrl(payload: unknown, apiUrl: string): string | null {
-	if (!payload || typeof payload !== "object") {
-		return null;
-	}
-
-	const data = payload as Record<string, unknown>;
-	const candidates = [
-		data.url,
-		data.link,
-		data.html_url,
-		data.raw_url,
-		data.paste,
-	];
-	for (const value of candidates) {
-		if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) {
-			return value.trim();
-		}
-	}
-
-	if (typeof data.id === "string" && data.id.trim().length > 0) {
-		return `${apiUrl.replace(/\/+$/, "")}/${data.id.trim()}`;
-	}
-
-	return null;
-}
-
-async function uploadPaste(
-	apiUrl: string,
+async function uploadPastebin(
+	devKey: string,
 	content: string,
+	userKey: string | undefined,
+	privacy: "0" | "1" | "2",
+	expire: string,
+	format: string,
+	name: string,
 ): Promise<string | null> {
 	try {
-		const response = await fetch(apiUrl, {
+		const body = new URLSearchParams();
+		body.set("api_option", "paste");
+		body.set("api_dev_key", devKey);
+		body.set("api_paste_code", content);
+		body.set("api_paste_private", privacy);
+		body.set("api_paste_expire_date", expire);
+		body.set("api_paste_format", format);
+		body.set("api_paste_name", name);
+		if (userKey) {
+			body.set("api_user_key", userKey);
+		}
+
+		const response = await fetch(PASTEBIN_POST_URL, {
 			method: "POST",
 			headers: {
-				"content-type": "text/plain; charset=utf-8",
+				"content-type": "application/x-www-form-urlencoded",
 			},
-			body: content,
+			body: body.toString(),
 		});
 		if (!response.ok) {
 			return null;
 		}
 
-		const contentType = response.headers.get("content-type") ?? "";
-		if (contentType.includes("application/json")) {
-			const payload = (await response.json()) as unknown;
-			return extractPasteUrl(payload, apiUrl);
-		}
-
 		const text = (await response.text()).trim();
+		if (/^Bad API request,/i.test(text)) {
+			return null;
+		}
 		return /^https?:\/\//i.test(text) ? text : null;
 	} catch {
 		return null;
 	}
+}
+
+async function sendMarkdownAttachment(
+	interaction: ChatInputCommandInteraction,
+	fileName: string,
+	content: string,
+	message: string,
+): Promise<boolean> {
+	const channel = interaction.channel;
+	if (!channel || !("send" in channel) || typeof channel.send !== "function") {
+		return false;
+	}
+
+	const truncated = content.slice(0, ATTACHMENT_MAX_CHARS);
+	await channel.send({
+		content: message,
+		files: [
+			{
+				name: fileName,
+				attachment: Buffer.from(truncated, "utf-8"),
+			},
+		],
+	});
+	return true;
 }
 
 export class DiscordBot {
@@ -582,53 +669,70 @@ export class DiscordBot {
 				const session = this.sessions.getSession(sessionId);
 				const action = context.command?.trim() || "not explicitly provided";
 				const reason = context.reason.trim() || "Interactive prompt detected.";
-				const options = context.options?.length
-					? context.options.join(" | ")
-					: null;
+				const options = context.options?.length ? context.options : null;
 				const snippet = sanitizeCodeBlockContent(
 					context.snippet || context.trigger,
 					INTERACTION_MESSAGE_SNIPPET_CHARS,
 				);
-				const lines = [
-					"Input requested by Codex.",
-					`Type: ${context.kind}`,
-					`Prompt: ${reason}`,
-					`Action: ${action}`,
-				];
+				const baseInfo = formatKeyValueBlock([
+					["type", context.kind],
+					["prompt", reason],
+					["action", action],
+					["sensitive_input", context.secret ? "yes" : "no"],
+				]);
+				const sections: string[] = ["**Input Requested**", baseInfo];
 				if (options) {
-					lines.push(`Options: ${options}`);
+					const formattedOptions = options
+						.slice(0, 8)
+						.map((option, index) => `${index + 1}. ${option}`)
+						.join("\n");
+					sections.push("**Options**", toCodeBlock(formattedOptions));
 				}
 				if (snippet.trim()) {
-					lines.push("", "Recent context:", "```", snippet, "```");
+					sections.push("**Recent Context**", toCodeBlock(snippet));
 				}
+				const respondHints = [
+					'/respond text:"<answer>" submit:true',
+					'/respond text:"<answer>" secret:true',
+					"/send-key key:enter|tab|up|down|esc|ctrl-c",
+				];
 				if (context.kind === "approval" || context.kind === "confirm") {
-					lines.push("", "Use /approve allow:true or /approve allow:false.");
+					respondHints.unshift("/approve allow:true", "/approve allow:false");
 				}
-				lines.push(
-					"",
-					'Use /respond text:"..." (add secret:true for passwords).',
+				sections.push(
+					"**How To Respond**",
+					toCodeBlock(respondHints.join("\n")),
 				);
-				lines.push("Use /send-key for enter/tab/arrow/esc/ctrl-c controls.");
-				const content = lines.join("\n");
+				const content = sections.join("\n\n");
 				await interaction
 					.followUp(withFooter(content, session))
 					.catch(() => undefined);
 			},
 		});
-		const header = `Job ${result.jobId} (${result.state}, ${result.durationMs}ms, exit ${result.exitCode})`;
+		const header = `Job \`${result.jobId}\` · ${result.state} · ${formatDuration(result.durationMs)} · exit ${result.exitCode}`;
 		const isLongTask =
 			result.durationMs >= LONG_TASK_DURATION_MS ||
 			result.output.length >= LONG_TASK_OUTPUT_CHARS;
 		const cleanedOutput = cleanOutputText(result.output, { aggressive: true });
+		const summary = extractSummary(cleanedOutput);
+		const summaryBlock = [
+			"**Job Finished**",
+			formatKeyValueBlock([
+				["job", result.jobId],
+				["state", result.state],
+				["exit_code", result.exitCode],
+				["duration", formatDuration(result.durationMs)],
+			]),
+			"**Summary**",
+			toCodeBlock(summary),
+		];
 		const baseBody = isLongTask
-			? `${header}\n\nSummary\n${extractSummary(
-					cleanedOutput,
-				)}\n\nSteer next step with /steer prompt:"<correction>"`
-			: `${header}\n\n${cleanedOutput}`;
+			? `${summaryBlock.join("\n\n")}\n\nUse \`/steer prompt:"<correction>"\` to guide the next step.`
+			: `${summaryBlock.join("\n\n")}\n\n**Output**\n${toCodeBlock(cleanedOutput.slice(0, 5000))}`;
 		const fullBody = withFooter(baseBody, result.session, result.runnerId);
 		const shouldUsePaste =
-			!!this.config.pasteApiUrl &&
-			fullBody.length >= this.config.pasteTriggerChars;
+			!!this.config.pastebinDevKey &&
+			fullBody.length >= this.config.pastebinTriggerChars;
 
 		if (shouldUsePaste) {
 			const pastePayload = [
@@ -646,18 +750,67 @@ export class DiscordBot {
 				"Output:",
 				cleanedOutput,
 			].join("\n");
-			const pasteUrl = await uploadPaste(
-				this.config.pasteApiUrl as string,
+			const pasteName = `${this.config.pastebinNamePrefix}-${result.jobId.slice(0, 8)}`;
+			const pasteUrl = await uploadPastebin(
+				this.config.pastebinDevKey as string,
 				pastePayload,
+				this.config.pastebinUserKey,
+				this.config.pastebinPrivacy,
+				this.config.pastebinExpire,
+				this.config.pastebinFormat,
+				pasteName,
 			);
 			if (pasteUrl) {
-				const shortBody = `${header}\n\nSummary\n${extractSummary(
-					cleanedOutput,
-				)}\n\nFull output: ${pasteUrl}\n\nSteer next step with /steer prompt:"<correction>"`;
+				const shortBody = `${summaryBlock.join("\n\n")}\n\nFull output (Pastebin): ${pasteUrl}\n\nUse \`/steer prompt:"<correction>"\` to guide the next step.`;
 				await sendChannelMessageInChunks(
 					interaction,
 					withFooter(shortBody, result.session, result.runnerId),
 				);
+				await interaction
+					.editReply(
+						withFooter(
+							`Job ${result.jobId} finished. Posted results in this thread.`,
+							result.session,
+							result.runnerId,
+						),
+					)
+					.catch(() => undefined);
+				return;
+			}
+		}
+
+		if (fullBody.length >= this.config.pastebinTriggerChars) {
+			const markdown = [
+				`# Codex Job ${result.jobId}`,
+				"",
+				`- State: ${result.state}`,
+				`- Exit: ${result.exitCode}`,
+				`- Duration: ${formatDuration(result.durationMs)}`,
+				`- Session: ${result.session.id}`,
+				"",
+				"## Prompt",
+				"",
+				prompt,
+				"",
+				"## Summary",
+				"",
+				summary,
+				"",
+				"## Output",
+				"",
+				cleanedOutput,
+			].join("\n");
+			const sent = await sendMarkdownAttachment(
+				interaction,
+				`codex-job-${result.jobId}.md`,
+				markdown,
+				withFooter(
+					`${header}\n\nLong output attached as markdown file. Use \`/updates\` for live snapshots.`,
+					result.session,
+					result.runnerId,
+				),
+			);
+			if (sent) {
 				await interaction
 					.editReply(
 						withFooter(
@@ -764,12 +917,12 @@ export class DiscordBot {
 					const interaction = update.interactionPending
 						? (update.interactionKind ?? "yes")
 						: "none";
-					return `${threadRef} | ${session.repoName}@${session.branch} | session:${session.id.slice(0, 8)} | status:${session.status} | runtime:${runtimeState} | last:${last} | input:${interaction}`;
+					return `- ${threadRef} · \`${session.repoName}@${session.branch}\` · runtime:\`${runtimeState}\` · input:\`${interaction}\` · last:\`${last}\` · session:\`${session.id.slice(0, 8)}\``;
 				});
 
 				await replyInChunks(
 					interaction,
-					`Active Threads (${sessions.length})\n${lines.join("\n")}`,
+					`**Active Threads (${sessions.length})**\n${lines.join("\n")}`,
 				);
 				return;
 			}
@@ -936,55 +1089,62 @@ export class DiscordBot {
 					: update.pendingJobs > 0
 						? "queued"
 						: "idle";
-
-				const lines = [
-					`Runtime: ${runtimeState}`,
-					`Session status: ${update.session.status}`,
-					`Job: ${update.jobId ?? "none"}`,
-					`Queued jobs: ${update.pendingJobs}`,
-					`Last state: ${update.lastState ?? "unknown"}`,
-					`Last exit: ${update.lastExitCode ?? "n/a"}`,
-					`Duration: ${update.lastDurationMs ?? "n/a"}ms`,
-					`Elapsed: ${elapsedSec ? `${elapsedSec}s` : "n/a"}`,
-					`Last update: ${lastUpdateSec ? `${lastUpdateSec}s ago` : "n/a"}`,
-					`Streamed chars: ${update.totalChars}`,
-					`Interaction pending: ${update.interactionPending ? "yes" : "no"}`,
+				const sections: string[] = [
+					"**Runtime Snapshot**",
+					formatKeyValueBlock([
+						["runtime", runtimeState],
+						["session_status", update.session.status],
+						["job", update.jobId ?? "none"],
+						["queued_jobs", update.pendingJobs],
+						["last_state", update.lastState ?? "unknown"],
+						["last_exit", update.lastExitCode ?? "n/a"],
+						["duration_ms", update.lastDurationMs ?? "n/a"],
+						["elapsed", elapsedSec ? `${elapsedSec}s` : "n/a"],
+						["last_update", lastUpdateSec ? `${lastUpdateSec}s ago` : "n/a"],
+						["streamed_chars", update.totalChars],
+						["interaction_pending", update.interactionPending ? "yes" : "no"],
+					]),
 				];
-				if (update.interactionDetails) {
-					lines.push(`Interaction details: ${update.interactionDetails}`);
-				}
-				if (update.interactionPending && update.interactionKind) {
-					lines.push(`Interaction type: ${update.interactionKind}`);
-				}
-				if (update.interactionPending && update.interactionPrompt) {
-					lines.push(`Interaction prompt: ${update.interactionPrompt}`);
-				}
-				if (update.interactionPending && update.interactionCommand) {
-					lines.push(`Interaction action: ${update.interactionCommand}`);
-				}
-				if (
-					update.interactionPending &&
-					update.interactionOptions &&
-					update.interactionOptions.length > 0
-				) {
-					lines.push(
-						`Interaction options: ${update.interactionOptions.join(" | ")}`,
+				if (update.interactionDetails || update.interactionPending) {
+					const interactionPairs: Array<[string, string | number | boolean]> =
+						[];
+					if (update.interactionDetails) {
+						interactionPairs.push(["details", update.interactionDetails]);
+					}
+					if (update.interactionKind) {
+						interactionPairs.push(["type", update.interactionKind]);
+					}
+					if (update.interactionPrompt) {
+						interactionPairs.push(["prompt", update.interactionPrompt]);
+					}
+					if (update.interactionCommand) {
+						interactionPairs.push(["action", update.interactionCommand]);
+					}
+					if (update.interactionSecret) {
+						interactionPairs.push(["sensitive_input", "yes"]);
+					}
+					if (
+						update.interactionOptions &&
+						update.interactionOptions.length > 0
+					) {
+						interactionPairs.push([
+							"options",
+							update.interactionOptions.join(" | "),
+						]);
+					}
+					sections.push(
+						"**Interaction**",
+						formatKeyValueBlock(interactionPairs),
 					);
-				}
-				if (update.interactionPending && update.interactionSecret) {
-					lines.push("Interaction input: sensitive");
 				}
 				if (update.interactionPending && update.interactionSnippet?.trim()) {
 					const interactionSnippet = sanitizeCodeBlockContent(
 						cleanOutputText(update.interactionSnippet, { aggressive: true }),
 						UPDATE_SNIPPET_CHARS,
 					);
-					lines.push(
-						"",
-						"Interaction context:",
-						"```",
-						interactionSnippet,
-						"```",
+					sections.push(
+						"**Interaction Context**",
+						toCodeBlock(interactionSnippet),
 					);
 				}
 				if (update.outputTail.trim()) {
@@ -996,13 +1156,13 @@ export class DiscordBot {
 						UPDATE_SNIPPET_CHARS,
 					);
 					if (snippet.trim()) {
-						lines.push("", "Output tail:", "```", snippet, "```");
+						sections.push("**Output Tail**", toCodeBlock(snippet));
 					}
 				}
 
 				await replyInChunks(
 					interaction,
-					withFooter(lines.join("\n"), update.session),
+					withFooter(sections.join("\n\n"), update.session),
 				);
 				return;
 			}

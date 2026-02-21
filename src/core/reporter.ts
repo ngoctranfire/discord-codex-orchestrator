@@ -5,14 +5,13 @@ export function formatFooter(
 	session: SessionRecord,
 	runnerId?: string | null,
 ): string {
-	const resolvedRunner = runnerId ?? session.runnerId ?? "none";
-	return [
-		`[session:${session.id}]`,
-		`[runner:${resolvedRunner}]`,
-		`[thread:${session.threadId ?? "none"}]`,
-		`[repo:${session.repoName}@${session.branch}]`,
-		`[status:${session.status}]`,
-	].join(" ");
+	const resolvedRunner = (runnerId ?? session.runnerId ?? "none").replace(
+		/^runner-/,
+		"",
+	);
+	const sessionShort = session.id.slice(0, 8);
+	const threadShort = (session.threadId ?? "none").slice(0, 8);
+	return `meta s:${sessionShort} r:${resolvedRunner} t:${threadShort} repo:${session.repoName}@${session.branch} status:${session.status}`;
 }
 
 export function withFooter(
@@ -22,10 +21,10 @@ export function withFooter(
 ): string {
 	const redacted = redactSecrets(content.trim());
 	if (!redacted) {
-		return formatFooter(session, runnerId);
+		return `\`${formatFooter(session, runnerId)}\``;
 	}
 
-	return `${redacted}\n\n${formatFooter(session, runnerId)}`;
+	return `${redacted}\n\n\`${formatFooter(session, runnerId)}\``;
 }
 
 export function splitForDiscord(text: string, maxLength = 1800): string[] {

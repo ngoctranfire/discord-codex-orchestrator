@@ -45,8 +45,13 @@ const envSchema = z.object({
 	REPO_ALLOWLIST_FILE: z.string().default(""),
 	MAX_CONCURRENT_SESSIONS: z.coerce.number().int().positive().default(4),
 	EXECUTION_TIMEOUT_MS: z.coerce.number().int().positive().default(300_000),
-	PASTE_API_URL: z.string().default(""),
-	PASTE_TRIGGER_CHARS: z.coerce.number().int().positive().default(6000),
+	PASTEBIN_DEV_KEY: z.string().default(""),
+	PASTEBIN_USER_KEY: z.string().default(""),
+	PASTEBIN_PRIVACY: z.enum(["0", "1", "2"]).default("1"),
+	PASTEBIN_EXPIRE: z.string().default("1W"),
+	PASTEBIN_FORMAT: z.string().default("text"),
+	PASTEBIN_NAME_PREFIX: z.string().default("dco"),
+	PASTEBIN_TRIGGER_CHARS: z.coerce.number().int().positive().default(6000),
 	CODEX_COMMAND: z.string().min(1).default("codex"),
 	CODEX_ARGS: z.string().default(""),
 	CODEX_APPROVAL_POLICY: approvalPolicySchema,
@@ -60,8 +65,13 @@ export interface AppConfig {
 	repoAllowlist: string[];
 	maxConcurrentSessions: number;
 	executionTimeoutMs: number;
-	pasteApiUrl?: string;
-	pasteTriggerChars: number;
+	pastebinDevKey?: string;
+	pastebinUserKey?: string;
+	pastebinPrivacy: "0" | "1" | "2";
+	pastebinExpire: string;
+	pastebinFormat: string;
+	pastebinNamePrefix: string;
+	pastebinTriggerChars: number;
 	codexCommand: string;
 	codexArgs: string[];
 	codexApprovalPolicy: "on-request" | "never";
@@ -205,8 +215,13 @@ export function loadConfig(): AppConfig {
 		repoAllowlist,
 		maxConcurrentSessions: env.MAX_CONCURRENT_SESSIONS,
 		executionTimeoutMs: env.EXECUTION_TIMEOUT_MS,
-		pasteApiUrl: env.PASTE_API_URL.trim() || undefined,
-		pasteTriggerChars: env.PASTE_TRIGGER_CHARS,
+		pastebinDevKey: env.PASTEBIN_DEV_KEY.trim() || undefined,
+		pastebinUserKey: env.PASTEBIN_USER_KEY.trim() || undefined,
+		pastebinPrivacy: env.PASTEBIN_PRIVACY,
+		pastebinExpire: env.PASTEBIN_EXPIRE.trim() || "1W",
+		pastebinFormat: env.PASTEBIN_FORMAT.trim() || "text",
+		pastebinNamePrefix: env.PASTEBIN_NAME_PREFIX.trim() || "dco",
+		pastebinTriggerChars: env.PASTEBIN_TRIGGER_CHARS,
 		codexCommand: env.CODEX_COMMAND,
 		codexArgs: splitArgs(env.CODEX_ARGS),
 		codexApprovalPolicy: env.CODEX_APPROVAL_POLICY,

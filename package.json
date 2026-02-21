@@ -1,11 +1,15 @@
 {
 	"name": "discord-codex-orchestrator",
 	"version": "0.1.0",
+	"license": "MIT",
 	"private": true,
 	"type": "module",
 	"description": "Local-first orchestrator to run Codex sessions from Discord",
 	"scripts": {
+		"setup": "node scripts/setup.cjs",
 		"dev": "bun run src/index.ts",
+		"start": "bun run src/index.ts",
+		"start:dist": "bun run build && bun run dist/index.js",
 		"build": "bun build src/index.ts --outdir dist --target node --format esm --external node-pty",
 		"typecheck": "tsc --noEmit",
 		"lint": "biome check .",

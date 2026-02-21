@@ -1,3 +1,3 @@
 # One path per line (absolute or relative to this file)
-/Users/ngoc/Desktop/AI Projects/discord-codex-orchestrator
-/Users/ngoc/Desktop/AI Projects/discord-mcp-ts
+# /absolute/path/to/repo-one
+# /absolute/path/to/repo-two
