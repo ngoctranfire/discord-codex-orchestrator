@@ -278,6 +278,26 @@ async function replyInChunks(
 	}
 }
 
+async function sendChannelMessageInChunks(
+	interaction: ChatInputCommandInteraction,
+	message: string,
+): Promise<void> {
+	const channel = interaction.channel;
+	if (!channel || !("send" in channel) || typeof channel.send !== "function") {
+		await replyInChunks(interaction, message);
+		return;
+	}
+
+	const chunks = splitForDiscord(message, DISCORD_SAFE_MESSAGE_CHARS);
+	if (chunks.length === 0) {
+		return;
+	}
+
+	for (const chunk of chunks) {
+		await channel.send(chunk);
+	}
+}
+
 function extractPasteUrl(payload: unknown, apiUrl: string): string | null {
 	if (!payload || typeof payload !== "object") {
 		return null;
@@ -634,15 +654,33 @@ export class DiscordBot {
 				const shortBody = `${header}\n\nSummary\n${extractSummary(
 					cleanedOutput,
 				)}\n\nFull output: ${pasteUrl}\n\nSteer next step with /steer prompt:"<correction>"`;
-				await replyInChunks(
+				await sendChannelMessageInChunks(
 					interaction,
 					withFooter(shortBody, result.session, result.runnerId),
 				);
+				await interaction
+					.editReply(
+						withFooter(
+							`Job ${result.jobId} finished. Posted results in this thread.`,
+							result.session,
+							result.runnerId,
+						),
+					)
+					.catch(() => undefined);
 				return;
 			}
 		}
 
-		await replyInChunks(interaction, fullBody);
+		await sendChannelMessageInChunks(interaction, fullBody);
+		await interaction
+			.editReply(
+				withFooter(
+					`Job ${result.jobId} finished. Posted results in this thread.`,
+					result.session,
+					result.runnerId,
+				),
+			)
+			.catch(() => undefined);
 	}
 
 	private async handleCommand(

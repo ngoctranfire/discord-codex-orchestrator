@@ -29,8 +29,9 @@ const RESPONSE_PATTERNS: RegExp[] = [
 	/\byes\/no\b/i,
 	/\byes or no\b/i,
 	/continue\?/i,
-	/\bapprove\b/i,
-	/\breject\b/i,
+	/\bproceed\?/i,
+	/\bapprove\s*(?:\/|or)\s*(?:reject|deny)\b/i,
+	/\b(?:approve|reject|allow|deny)\?/i,
 	/\[[yn]\/[yn]\]/i,
 	/\(y\/n\)/i,
 	/\(yes\/no\)/i,
@@ -67,6 +68,7 @@ const TEXT_INPUT_PATTERNS: RegExp[] = [
 ];
 const PROMPT_END_PATTERN = /[:?]\s*$/;
 const LEADING_PROMPT_MARKER = /^\?\s+/;
+const LIST_ITEM_PATTERN = /^[-*]\s+/;
 const NUMBERED_OPTION_PATTERN = /^(?:\d+|[A-Za-z])[.)]\s+(.+)$/;
 const DASH_OPTION_PATTERN = /^[-*]\s+(.+)$/;
 const INLINE_OPTION_PATTERN = /(?:options?|choices?)\s*:\s*(.+)$/i;
@@ -184,6 +186,12 @@ function findPromptIndex(lines: string[]): number {
 		if (!line || line.length < 2) {
 			continue;
 		}
+		if (line.length > 320) {
+			continue;
+		}
+		if (LIST_ITEM_PATTERN.test(line) && !PROMPT_END_PATTERN.test(line)) {
+			continue;
+		}
 
 		if (LEADING_PROMPT_MARKER.test(line)) {
 			return i;
@@ -191,7 +199,11 @@ function findPromptIndex(lines: string[]): number {
 		if (hasPattern(APPROVAL_INTENT_PATTERNS, line)) {
 			return i;
 		}
-		if (hasPattern(RESPONSE_PATTERNS, line)) {
+		if (
+			hasPattern(RESPONSE_PATTERNS, line) &&
+			(PROMPT_END_PATTERN.test(line) ||
+				/\b(?:y\/n|yes\/no|yes or no)\b/i.test(line))
+		) {
 			return i;
 		}
 		if (hasPattern(PASSWORD_PATTERNS, line) && PROMPT_END_PATTERN.test(line)) {

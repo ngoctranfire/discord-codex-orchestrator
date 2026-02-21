@@ -103,4 +103,61 @@ describe("SessionManager respondToInteraction", () => {
 
 		store.close();
 	});
+
+	test("returns expired interaction hint when prompt already ended", () => {
+		const root = mkdtempSync(join(tmpdir(), "dco-sm-"));
+		tempRoots.push(root);
+		const repoPath = join(root, "repo");
+		mkdirSync(repoPath);
+		const dbPath = join(root, "orchestrator.db");
+		const store = new Store(dbPath);
+		const queue = new SessionQueue();
+
+		const fakeRunner = {
+			isRunning: () => false,
+			isAwaitingInteraction: () => false,
+			respondToInteraction: () => undefined,
+		};
+
+		const manager = new SessionManager(
+			store,
+			queue,
+			fakeRunner as unknown as Runner,
+			buildConfig(repoPath, dbPath),
+		);
+		const session = manager.createSession(repoPath, "main", "home", "thread");
+		store.updateSessionStatus(session.id, "idle");
+
+		(
+			manager as unknown as {
+				liveUpdatesBySession: Map<string, Record<string, unknown>>;
+			}
+		).liveUpdatesBySession.set(session.id, {
+			running: false,
+			pendingJobs: 0,
+			jobId: "job-1",
+			startedAt: Date.now() - 1000,
+			updatedAt: Date.now(),
+			totalChars: 0,
+			outputTail: "",
+			interactionPending: false,
+			interactionDetails:
+				"Last interaction expired: confirm prompt was not answered before job ended.",
+			interactionKind: "confirm",
+			interactionPrompt: "Continue? (y/n)",
+			interactionCommand: null,
+			interactionOptions: null,
+			interactionSnippet: "Continue? (y/n)",
+			interactionSecret: false,
+			lastState: "completed",
+			lastExitCode: 0,
+			lastDurationMs: 1234,
+		});
+
+		expect(() =>
+			manager.respondToInteraction(session.id, "y", true, false),
+		).toThrow(/Last interaction expired:/);
+
+		store.close();
+	});
 });

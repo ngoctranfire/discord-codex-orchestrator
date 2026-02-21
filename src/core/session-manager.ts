@@ -92,6 +92,17 @@ export class SessionManager {
 		return this.store.recoverSessionsOnStartup();
 	}
 
+	private buildExpiredInteractionSuffix(sessionId: string): string {
+		const live = this.liveUpdatesBySession.get(sessionId);
+		if (!live?.interactionDetails) {
+			return "";
+		}
+		if (!live.interactionDetails.startsWith("Last interaction expired:")) {
+			return "";
+		}
+		return ` ${live.interactionDetails}`;
+	}
+
 	private resolveAllowedRepo(repoInput: string): string {
 		if (this.config.repoAllowlist.length === 0) {
 			throw new Error(
@@ -296,7 +307,7 @@ export class SessionManager {
 		const live = this.liveUpdatesBySession.get(sessionId);
 		if (!live?.interactionPending) {
 			throw new Error(
-				`Session '${sessionId}' has no pending approval request.`,
+				`Session '${sessionId}' has no pending approval request.${this.buildExpiredInteractionSuffix(sessionId)}`,
 			);
 		}
 		if (
@@ -346,7 +357,7 @@ export class SessionManager {
 		const live = this.liveUpdatesBySession.get(sessionId);
 		if (!live?.interactionPending) {
 			throw new Error(
-				`Session '${sessionId}' has no pending interactive prompt.`,
+				`Session '${sessionId}' has no pending interactive prompt.${this.buildExpiredInteractionSuffix(sessionId)}`,
 			);
 		}
 		if (session.status !== "running" || !this.runner.isRunning(sessionId)) {
@@ -386,7 +397,7 @@ export class SessionManager {
 		const session = this.getSession(sessionId);
 		if (session.status !== "running" || !this.runner.isRunning(sessionId)) {
 			throw new Error(
-				`Session '${sessionId}' is not running. Start /ask before sending keys.`,
+				`Session '${sessionId}' is not running. Start /ask before sending keys.${this.buildExpiredInteractionSuffix(sessionId)}`,
 			);
 		}
 
@@ -599,6 +610,8 @@ export class SessionManager {
 				this.store.addMessage(sessionId, "assistant", safeMessage);
 				const current = this.liveUpdatesBySession.get(sessionId);
 				if (current) {
+					const pendingKind = current.interactionKind ?? "input";
+					const pendingPrompt = current.interactionPrompt;
 					current.running = false;
 					current.updatedAt = Date.now();
 					current.lastState = "error";
@@ -608,6 +621,12 @@ export class SessionManager {
 					current.outputTail = `${current.outputTail}\n${safeMessage}`.slice(
 						-LIVE_OUTPUT_TAIL_LIMIT,
 					);
+					if (current.interactionPending) {
+						current.interactionPending = false;
+						current.interactionDetails = pendingPrompt
+							? `Last interaction expired: ${pendingKind} prompt '${pendingPrompt}' was not answered before job ended.`
+							: `Last interaction expired: ${pendingKind} prompt was not answered before job ended.`;
+					}
 					this.liveUpdatesBySession.set(sessionId, current);
 				}
 				throw error;
@@ -651,13 +670,20 @@ export class SessionManager {
 			);
 			const current = this.liveUpdatesBySession.get(sessionId);
 			if (current) {
+				const pendingKind = current.interactionKind ?? "input";
+				const pendingPrompt = current.interactionPrompt;
+				const hadPendingInteraction = current.interactionPending;
 				current.running = false;
 				current.updatedAt = Date.now();
 				current.lastState = result.state;
 				current.lastExitCode = result.exitCode;
 				current.lastDurationMs = result.durationMs;
 				current.interactionPending = false;
-				current.interactionDetails = null;
+				current.interactionDetails = hadPendingInteraction
+					? pendingPrompt
+						? `Last interaction expired: ${pendingKind} prompt '${pendingPrompt}' was not answered before job ended.`
+						: `Last interaction expired: ${pendingKind} prompt was not answered before job ended.`
+					: null;
 				current.outputTail = savedOutput.slice(-LIVE_OUTPUT_TAIL_LIMIT);
 				this.liveUpdatesBySession.set(sessionId, current);
 			}

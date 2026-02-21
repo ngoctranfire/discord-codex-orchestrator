@@ -113,4 +113,15 @@ describe("approval-context", () => {
 		const context = extractInteractionContext(input);
 		expect(context?.kind).toBe("text");
 	});
+
+	test("does not trigger on slash-command list chatter", () => {
+		const input = [
+			"Includes:",
+			"- Discord slash-command bot flows (/new, /ask, /steer, /approve, /updates)",
+			"- TypeScript/Bun scaffolding",
+			"Use /approve allow:true or /approve allow:false.",
+		].join("\n");
+		expect(detectInteractionPrompt(input)).toBeFalse();
+		expect(extractInteractionContext(input)).toBeNull();
+	});
 });
