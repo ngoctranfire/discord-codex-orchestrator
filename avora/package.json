@@ -1,0 +1,17 @@
+{
+	"name": "avora",
+	"private": true,
+	"version": "0.1.0",
+	"description": "Avora — curated events platform. Expo mobile app (users + curators), TanStack Start admin portal, Convex backend.",
+	"workspaces": ["apps/*", "packages/*"],
+	"scripts": {
+		"dev:backend": "bun run --filter @avora/backend dev",
+		"dev:mobile": "bun run --filter @avora/mobile start",
+		"dev:admin": "bun run --filter @avora/admin dev",
+		"typecheck": "bun run --filter '*' typecheck",
+		"migrate": "bun run --filter @avora/backend migrate"
+	},
+	"devDependencies": {
+		"typescript": "^5.9.3"
+	}
+}

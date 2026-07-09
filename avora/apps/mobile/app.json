@@ -1,0 +1,28 @@
+{
+	"expo": {
+		"name": "Avora",
+		"slug": "avora",
+		"version": "0.1.0",
+		"scheme": "avora",
+		"orientation": "portrait",
+		"userInterfaceStyle": "dark",
+		"backgroundColor": "#0B0C12",
+		"newArchEnabled": true,
+		"ios": {
+			"supportsTablet": false,
+			"bundleIdentifier": "app.avora.mobile"
+		},
+		"android": {
+			"package": "app.avora.mobile",
+			"edgeToEdgeEnabled": true
+		},
+		"web": {
+			"output": "static",
+			"bundler": "metro"
+		},
+		"plugins": ["expo-router", "expo-secure-store"],
+		"experiments": {
+			"typedRoutes": false
+		}
+	}
+}

@@ -1,0 +1,27 @@
+{
+	"name": "@avora/backend",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "convex dev",
+		"deploy": "convex deploy",
+		"codegen": "convex codegen",
+		"typecheck": "tsc -p convex",
+		"migrate": "convex run migrations:runAll",
+		"seed": "convex run seed:run"
+	},
+	"dependencies": {
+		"@auth/core": "^0.41.1",
+		"@avora/shared": "workspace:*",
+		"@convex-dev/auth": "^0.0.94",
+		"@convex-dev/migrations": "^0.3.5",
+		"convex": "^1.42.1",
+		"convex-helpers": "^0.1.115",
+		"zod": "^4.4.3"
+	},
+	"devDependencies": {
+		"@types/node": "^26.1.1",
+		"typescript": "^5.9.3"
+	}
+}

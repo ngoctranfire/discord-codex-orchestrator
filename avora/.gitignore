@@ -1,0 +1,12 @@
+node_modules/
+.expo/
+.expo-shared/
+dist/
+.output/
+.nitro/
+.tanstack/
+.vite/
+.env
+.env.local
+*.log
+.DS_Store
