@@ -8,8 +8,13 @@
 		"dev:backend": "bun run --filter @avora/backend dev",
 		"dev:mobile": "bun run --filter @avora/mobile start",
 		"dev:admin": "bun run --filter @avora/admin dev",
+		"build:admin": "bun run --filter @avora/admin build",
+		"start:admin": "bun run --filter @avora/admin start",
 		"typecheck": "bun run --filter '*' typecheck",
 		"migrate": "bun run --filter @avora/backend migrate"
+	},
+	"engines": {
+		"bun": ">=1.3.0"
 	},
 	"devDependencies": {
 		"typescript": "^5.9.3"
